@@ -36,7 +36,7 @@ const RELAY_PATH = path.join(__dirname, 'contributor-relay.js');
 // bash and no WebSocket are ever touched.
 // ---------------------------------------------------------------------------
 
-function loadRelay({ backend = 'copilot', backendBinary = null, backendPerm = '--allow-all', backendPermShell = null, model = '', reasoningEffort = '', cliStates = ['ready'], procAlive = true, mode = 'interactive', execFileResult = null, statusFile = null, paneText = null, env = null, cliVersion = null, attachedClients = false, attachedIdleMs = 0, clientActivityRaw = null, listClientsThrows = false, prMeta = null, sessionMissing = false, newSessionFails = false, gitStatus = '', ghIssueEditFailures = 0, subIssuesSummary = null, mlxPreflightError = null, forgejoResponse = null } = {}) {
+function loadRelay({ backend = 'copilot', backendBinary = null, backendPerm = '--allow-all', backendPermShell = null, model = '', reasoningEffort = '', cliStates = ['ready'], procAlive = true, mode = 'interactive', execFileResult = null, statusFile = null, paneText = null, env = null, cliVersion = null, attachedClients = false, attachedIdleMs = 0, clientActivityRaw = null, listClientsThrows = false, prMeta = null, sessionMissing = false, sessionProbeTimeout = false, newSessionFails = false, newSessionError = null, gitStatus = '', ghIssueEditFailures = 0, subIssuesSummary = null, mlxPreflightError = null, forgejoResponse = null } = {}) {
   const commands = [];
   const tmuxNewSessions = [];
   // #7924: how many `gh issue edit` calls fail before one succeeds — models a
@@ -78,11 +78,20 @@ function loadRelay({ backend = 'copilot', backendBinary = null, backendPerm = '-
       return JSON.stringify({ result: { process_info: { foreground_processes: [{ name: backend }] } } });
     }
     if (/\btmux has-session\b/.test(cmd)) {
+      // #24851: a probe that TIMED OUT is not a probe that saw the session die.
+      // execSync reports the timeout as code ETIMEDOUT, which is what
+      // probeTmuxSession() reads as 'unresponsive'.
+      if (sessionProbeTimeout) {
+        const err = new Error('Command failed: tmux has-session');
+        err.code = 'ETIMEDOUT';
+        throw err;
+      }
       if (tmuxSessionGone()) throw new Error('no server running on /tmp/tmux-1000/default');
       return '';
     }
     if (/\btmux new-session\b/.test(cmd)) {
       tmuxNewSessions.push({ cmd, env: { ...(opts?.env || process.env) } });
+      if (newSessionError) throw new Error(newSessionError);
       if (newSessionFails) throw new Error('tmux: cannot create session');
       sessionGone = false;
       return '';
@@ -314,6 +323,10 @@ function loadRelay({ backend = 'copilot', backendBinary = null, backendPerm = '-
       execFile: fakeExecFile,
       spawn: fakeSpawn,
       execFileSync: fakeExecFileSync,
+      spawnSync: (bin, args) => {
+        assert.deepStrictEqual([bin, args], ['git', ['--version']]);
+        return { stdout: 'git version 2.45.0\n' };
+      },
     },
     ws: class FakeWebSocket {
       static get OPEN() { return 1; }
@@ -5090,6 +5103,60 @@ function attachHubSinks(relay) {
   return { hubs, sentA, sentB };
 }
 
+test('#25022 lent credentials stay bound to the task and issuing hub', () => {
+  const relay = loadRelay({ env: { ...MULTI_HUB_ENV, HIVE_REWORK_FANOUT: '1' } });
+  try {
+    const { hubs: [owner, other], sentA } = attachHubSinks(relay);
+    const task = {
+      kind: 'fix-pr', task_id: 'lent-42', task_gen: 12, host: 'github.com',
+      prompt: 'Run $HIVE_FIX_PUSH --pr base/project#42',
+      fix_prs: [{
+        repo: 'base/project', number: 42, lent_push: true,
+        head_repo: 'fork/project', head_ref: 'fix/branch', head_sha: 'a'.repeat(40),
+      }],
+    };
+    const token = 'ghs_test_lent_push';
+    const frame = {
+      type: 'fix_push_credential', task_id: task.task_id, task_gen: task.task_gen,
+      repo: 'base/project', number: 42, github_token: token,
+      token_expires_at: new Date(Date.now() + 600000).toISOString(),
+    };
+    const receive = (msg, hub = owner) => relay.handleMessage(JSON.stringify(msg), hub);
+    fs.writeFileSync(relay.GH_TOKEN_CACHE, 'the primary key', { mode: 0o600 });
+    receive(frame);
+    assert.ok(!fs.existsSync(relay.FIX_PUSH_DIR));
+    relay.deferredFixes.push({ task, hub: owner });
+    relay.setCliReady(true);
+    assert.equal(relay.startReworkFanout(owner, 'test'), false);
+    assert.equal(relay.deferredFixes[0].task, task);
+    assert.match(relay.resolveTaskPrompt(task), /fix-push\.js' --pr base\/project#42/);
+    receive(frame, other);
+    receive({ ...frame, task_gen: 13 });
+    assert.ok(!fs.existsSync(relay.FIX_PUSH_DIR));
+    receive(frame);
+    assert.equal(fs.readFileSync(relay.GH_TOKEN_CACHE, 'utf8'), 'the primary key');
+    const file = path.join(relay.FIX_PUSH_DIR, 'hive-fix-push-lent-42.json');
+    assert.ok(fs.existsSync(file));
+
+    fs.writeFileSync(`${file}.result`, JSON.stringify({ result: 'refused', detail: `refused ${token}` }), { mode: 0o600 });
+    const done = { type: 'task_complete', task_id: task.task_id, task_gen: task.task_gen, seq: 1 };
+    relay.sendTo(other, done);
+    assert.ok(fs.existsSync(file));
+    relay.sendTo(owner, done);
+    const report = sentA.find(msg => msg.type === 'task_complete');
+    assert.equal(report.lent_push_result, 'refused');
+    assert.equal(report.lent_push_detail, 'refused ***');
+    assert.deepEqual(fs.readdirSync(relay.FIX_PUSH_DIR), []);
+
+    receive(frame);
+    receive({ type: 'task_revoke', task_id: task.task_id }, other);
+    assert.ok(fs.existsSync(file));
+    receive({ type: 'task_revoke', task_id: task.task_id });
+    assert.deepEqual(relay.deferredFixes, []);
+    assert.deepEqual(fs.readdirSync(relay.FIX_PUSH_DIR), []);
+  } finally { teardown(relay); }
+});
+
 function withImmediateTimers(fn) {
   const origSetTimeout = global.setTimeout;
   global.setTimeout = (cb) => { cb(); return 0; };
@@ -6251,11 +6318,16 @@ test('#13456 reasoning: the relay drains the spool into rows with identity, toke
     assert.strictEqual(state.task_id, 'act-1');
     assert.ok(!JSON.stringify(state).includes('ghs_activitysecret') && !JSON.stringify(state).includes('SECRET PROMPT'), 'the shim state carries no token or prompt');
     const at = Date.now();
-    fs.writeFileSync(path.join(sessions, 's1', 'events.jsonl'), [
+    const sessionFile = path.join(sessions, 's1', 'events.jsonl');
+    fs.writeFileSync(sessionFile, [
       JSON.stringify({ type: 'session.start', timestamp: new Date(at - 4000).toISOString(), data: { sessionId: 's1', context: { cwd: process.cwd() } } }),
       JSON.stringify({ type: 'user.message', timestamp: new Date(at - 3000).toISOString(), data: { content: 'SECRET PROMPT TEXT' } }),
       JSON.stringify({ type: 'assistant.message', timestamp: new Date(at - 2000).toISOString(), data: { content: 'Pushing the fix branch before opening the PR.', toolRequests: [{ toolCallId: 'call_1', arguments: { command: 'git push origin fix' } }] } }),
     ].join('\n') + '\n');
+    // #22887: a just-written file's mtime can fall below the relay's start, and
+    // copilotTranscriptFiles (#25225) skips anything older; stamp it ahead.
+    const later = new Date(Date.now() + 60000);
+    fs.utimesSync(sessionFile, later, later);
     assert.ok(relayAudit.recordShimCommand({ state, op: 'git', args: ['push', 'origin', 'fix'], startedAt: at, durationMs: 10, exit: 0, cwd: state.checkout, pid: 7 }));
     assert.ok(relayAudit.recordShimCommand({ state, op: 'git', args: ['fetch', 'origin'], startedAt: at, durationMs: 5, exit: 0, cwd: state.checkout, pid: 8 }));
     assert.ok(!relayAudit.recordShimCommand({ state, op: 'git', args: ['status'], startedAt: at, durationMs: 1, exit: 0, cwd: state.checkout, pid: 9 }));
@@ -15349,6 +15421,46 @@ test('pane-classifier: classifyReadiness reads backend-specific ready/login/onbo
   assert.strictEqual(paneClassifier.classifyReadiness('$ ', 'goose'), 'starting');
 });
 
+// Regression: AGENT_BACKEND=litellm is the claude binary pointed at a LiteLLM
+// proxy (config/backends.conf: `litellm) echo "claude"`), so the pane it draws
+// is Claude Code's pane. Both classifiers used to branch only on the literal
+// 'claude'/'fakeclaude', so a litellm relay fell through to the generic
+// shell-shaped branch: readiness called a `$` shell prompt 'ready' before the
+// CLI was up, and classifyPane could never see claude's `⏵⏵` idle footer, so a
+// finished turn stayed WORKING and the relay held the task with nothing in the
+// log after "Task credential refreshed".
+test('pane-classifier: litellm classifies as the claude UI it actually draws', () => {
+  const idleClaudePane = [
+    '✻ Worked for 12s',
+    '',
+    '  Opened the pull request.',
+    '',
+    '❯ ',
+    '────────────────────────────────────────',
+    '  ⏵⏵ bypass permissions on (shift+tab to cycle)',
+  ].join('\n');
+  const busyClaudePane = [
+    '✻ Puttering… (12m 12s · ↓ 20.1k tokens)',
+    '',
+    '  ⏵⏵ bypass permissions on (shift+tab to cycle) · esc to interrupt',
+  ].join('\n');
+
+  // A finished turn is IDLE_COMPLETE for litellm exactly as for claude.
+  assert.strictEqual(paneClassifier.classifyPane(idleClaudePane, 'claude'), paneClassifier.PANE_STATE_IDLE_COMPLETE);
+  assert.strictEqual(paneClassifier.classifyPane(idleClaudePane, 'litellm'), paneClassifier.PANE_STATE_IDLE_COMPLETE);
+  // A turn still running stays WORKING for both (claude's busy marker wins).
+  assert.strictEqual(paneClassifier.classifyPane(busyClaudePane, 'litellm'), paneClassifier.PANE_STATE_WORKING);
+  // Claude's persistent footer alone is enough for readiness on both names;
+  // the generic branch required a `>`/`$`/`❯` line ending and said 'starting'.
+  assert.strictEqual(paneClassifier.classifyReadiness('  ⏵⏵ bypass permissions on (shift+tab to cycle)', 'claude'), 'ready');
+  assert.strictEqual(paneClassifier.classifyReadiness('  ⏵⏵ bypass permissions on (shift+tab to cycle)', 'litellm'), 'ready');
+  // A bare shell prompt is NOT a ready CLI under either name. The generic
+  // branch read the trailing `$` as readiness and let the relay type a task
+  // prompt into the shell before Claude Code had started.
+  assert.strictEqual(paneClassifier.classifyReadiness('andan02@mac hive-relay-v6$ ', 'claude'), 'starting');
+  assert.strictEqual(paneClassifier.classifyReadiness('andan02@mac hive-relay-v6$ ', 'litellm'), 'starting');
+});
+
 test('pane-classifier: copilot 1.0.88 footer chrome ("/ commands" without "for help") is ready/idle, "Working … esc interrupt" is busy', () => {
   const fixture = (name) => fs.readFileSync(path.join(PANE_FIXTURES_DIR, `${name}.pane.txt`), 'utf8');
   assert.strictEqual(paneClassifier.classifyReadiness(fixture('copilot_1_0_88_idle'), 'copilot'), 'ready');
@@ -16026,6 +16138,11 @@ test('#22731 a fix-pr task\'s own target PR is attributed once its head moves', 
       task: { ...task, fix_prs: [{ ...task.fix_prs[0], rerouted_from: 'someone-else' }] },
     });
     assert.strictEqual(rerouted.status, relay.PR_ATTRIBUTION_CONFIRMED, 'a reroute grants another contributor\'s PR');
+    const lent = relay.prAttributionEvidence(meta('6c4de6c0000000', { author: { login: 'someone-else' } }), {
+      ...opts,
+      task: { ...task, fix_prs: [{ ...task.fix_prs[0], lent_push: true }] },
+    });
+    assert.strictEqual(lent.status, relay.PR_ATTRIBUTION_CONFIRMED, 'a lent key grants another contributor\'s PR');
 
     // Any other PR on a fix-pr task's pane is judged by the ordinary rules.
     const other = relay.prAttributionEvidence(
@@ -18861,6 +18978,33 @@ test('#6967 a supported backend reads the published pool-keyed reading (healthy 
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
+test('#25129 copilot is a guard-supported backend', () => {
+  const dir = poolDir6967();
+  publishReading6967(dir, 'copilot', JSON.stringify({ state: 'available', limits: [{ id: 'monthly-premium-requests', kind: 'monthly', pct_remaining: 55 }] }));
+  const relay = loadRelay({ backend: 'copilot', env: { HIVE_CONTRIBUTOR_QUOTA_POOL_DIR: dir, HIVE_CONTRIBUTOR_QUOTA_UNPROVISIONED: '', HIVE_CONTRIBUTOR_COPILOT_MONTHLY_ALLOWANCE: '300' } });
+  try {
+    assert.strictEqual(relay.readContributorQuotaReading().state, 'available');
+    assert.strictEqual(relay.evaluateContributorQuota({ title: 'x', complexity: 'medium' }).admit, true);
+  } finally {
+    teardown(relay);
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('#25129 copilot without a valid allowance stays unprovisioned with an explicit pool dir', () => {
+  for (const raw of ['', '0', 'abc', '-1', '1.5', '9223372036854775808']) {
+    const dir = poolDir6967();
+    const relay = loadRelay({ backend: 'copilot', env: { HIVE_CONTRIBUTOR_QUOTA_POOL_DIR: dir, HIVE_CONTRIBUTOR_COPILOT_MONTHLY_ALLOWANCE: raw } });
+    try {
+      assert.strictEqual(relay.readContributorQuotaReading().state, 'unprovisioned', `allowance ${JSON.stringify(raw)}`);
+      assert.strictEqual(relay.evaluateContributorQuota({ title: 'x', complexity: 'medium' }).admit, true);
+    } finally {
+      teardown(relay);
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
 test('#6967 a supported backend holds on a below-reserve published reading', () => {
   const dir = poolDir6967();
   publishReading6967(dir, 'codex', JSON.stringify({ state: 'available', limits: [{ id: 'five_hour', kind: 'five_hour', pct_remaining: 5 }] }));
@@ -18908,11 +19052,11 @@ test('#6967 a probe-error reading (state unknown) published by Go holds, never a
 });
 
 test('#6967 an unsupported backend keeps unprovisioned/admit even with a pool dir (AC#7)', () => {
-  // copilot has no quota adapter; the flip must not strand it holding. With a
+  // pi has no quota adapter; the flip must not strand it holding. With a
   // pool dir set but no reading, it stays `unprovisioned` and admits, exactly
   // as before — the guard is unavailable, not on.
   const dir = poolDir6967();
-  const relay = loadRelay({ backend: 'copilot', env: { HIVE_CONTRIBUTOR_QUOTA_POOL_DIR: dir } });
+  const relay = loadRelay({ backend: 'pi', env: { HIVE_CONTRIBUTOR_QUOTA_POOL_DIR: dir } });
   assert.strictEqual(relay.readContributorQuotaReading().state, 'unprovisioned',
     'an unsupported backend never adopts the published-reading hold');
   assert.strictEqual(relay.evaluateContributorQuota({ title: 'x' }).admit, true);
@@ -19093,12 +19237,12 @@ test('#7002 unknown readings still hold', () => {
 });
 
 test('#6987 an unsupported backend is unchanged under the default derivation (AC#7)', () => {
-  // copilot has no adapter. Even with a reading sitting in the derived dir, an
+  // pi has no adapter. Even with a reading sitting in the derived dir, an
   // unsupported backend never adopts it: it stays unprovisioned/admit, so the
   // default-on change never strands a backend with no adapter (#6833 criterion 8).
   const base = fs.mkdtempSync(path.join(__dirname, '..', '.relay-test-tmp', 'xdg6987-'));
-  publishDefaultReading6987(base, 'copilot', JSON.stringify({ state: 'available', limits: [{ id: 'weekly', kind: 'weekly', pct_remaining: 3 }] }));
-  const relay = loadRelay({ backend: 'copilot', env: { XDG_CONFIG_HOME: base, HIVE_CONTRIBUTOR_QUOTA_POOL_DIR: '', HIVE_CONTRIBUTOR_QUOTA_READING_FILE: '', HIVE_CONTRIBUTOR_QUOTA_READING_JSON: '' } });
+  publishDefaultReading6987(base, 'pi', JSON.stringify({ state: 'available', limits: [{ id: 'weekly', kind: 'weekly', pct_remaining: 3 }] }));
+  const relay = loadRelay({ backend: 'pi', env: { XDG_CONFIG_HOME: base, HIVE_CONTRIBUTOR_QUOTA_POOL_DIR: '', HIVE_CONTRIBUTOR_QUOTA_READING_FILE: '', HIVE_CONTRIBUTOR_QUOTA_READING_JSON: '' } });
   assert.strictEqual(relay.readContributorQuotaReading().state, 'unprovisioned',
     'an unsupported backend ignores the published reading and stays guard-unavailable');
   assert.strictEqual(relay.evaluateContributorQuota({ title: 'x' }).admit, true);
@@ -19273,12 +19417,12 @@ test('#22729 a stale reading in an EXPLICIT pool dir still holds', () => {
 });
 
 test('#6987 the marker never affects an unsupported backend', () => {
-  // copilot has no adapter, so no publisher will ever feed its pool; even a
+  // pi has no adapter, so no publisher will ever feed its pool; even a
   // fresh marker (e.g. leftover from a mis-keyed write) must not hold it
   // (#6833 criterion 8 — unchanged behaviour for backends with no adapter).
   const base = fs.mkdtempSync(path.join(__dirname, '..', '.relay-test-tmp', 'xdg6987b-'));
-  publishDefaultMarker6987(base, 'copilot');
-  const relay = loadRelay({ backend: 'copilot', env: { XDG_CONFIG_HOME: base, HIVE_CONTRIBUTOR_QUOTA_POOL_DIR: '', HIVE_CONTRIBUTOR_QUOTA_READING_FILE: '', HIVE_CONTRIBUTOR_QUOTA_READING_JSON: '' } });
+  publishDefaultMarker6987(base, 'pi');
+  const relay = loadRelay({ backend: 'pi', env: { XDG_CONFIG_HOME: base, HIVE_CONTRIBUTOR_QUOTA_POOL_DIR: '', HIVE_CONTRIBUTOR_QUOTA_READING_FILE: '', HIVE_CONTRIBUTOR_QUOTA_READING_JSON: '' } });
   assert.strictEqual(relay.readContributorQuotaReading().state, 'unprovisioned');
   assert.strictEqual(relay.evaluateContributorQuota({ title: 'x' }).admit, true);
   teardown(relay);
@@ -21040,6 +21184,34 @@ test('#7907 with the settle at zero (the harness default) a verdict is judged on
 // relaunched within a single readiness poll; and when it cannot be recreated
 // the current task is failed as `environment` on that same poll, not ten
 // minutes later.
+
+// #24851 follow-up: a has-session PROBE that times out is not proof the
+// session died. The old tmuxSessionMissing() treated 'unresponsive' as
+// missing, so a loaded machine produced "session no longer exists" → new-
+// session → "duplicate session" → repeat, forever, while the pane was alive.
+// One poll must therefore probe but never recreate.
+test('#7863/#24851 a timed-out session probe does not recreate a live session', () => {
+  const { relay } = captureStartupWithImmediateTimers(
+    { sessionProbeTimeout: true, cliStates: ['starting'] }, 1);
+  try {
+    assert.ok(relay.__commands.some(c => /tmux has-session/.test(c)),
+      'the readiness poll never probed the session');
+    assert.ok(!relay.__commands.some(c => /tmux new-session/.test(c)),
+      `a timed-out probe must not trigger a recreate, got: ${JSON.stringify(relay.__commands.filter(c => /new-session/.test(c)))}`);
+  } finally {
+    teardown(relay);
+  }
+});
+
+test('#7863/#24851 `duplicate session` on recreate means the session is present, not a failure', () => {
+  const relay = loadRelay({ sessionMissing: true, newSessionError: 'tmux: duplicate session: contributor' });
+  try {
+    assert.strictEqual(relay.recreateTmuxSession(), 'present',
+      'a duplicate-session error must be reported as present, not as a recreate failure');
+  } finally {
+    teardown(relay);
+  }
+});
 
 test('#7863 a vanished tmux session is recreated and the CLI relaunched within one readiness poll', () => {
   const { relay } = captureStartupWithImmediateTimers({ sessionMissing: true, cliStates: ['starting'] }, 1);
@@ -23607,6 +23779,17 @@ test('tls-mismatch: the altname error is recognised by code or by message, nothi
       { name: 'null', err: null, want: false },
     ];
     for (const c of cases) assert.strictEqual(relay.isTLSHostMismatchError(c.err), c.want, c.name);
+  } finally { teardown(relay); }
+});
+
+test('relay status retains the spoke tunnel prefix', () => {
+  const relay = loadRelay({ backend: 'claude' });
+  try {
+    for (const suffix of ['/contribute', '/api/contribute/ws']) {
+      const url = relay.contributeStatusURL({ sourceURL: 'wss://hub.example.org/h/byo-alice--home' + suffix });
+      assert.strictEqual(url.href, 'https://hub.example.org/h/byo-alice--home/api/contribute/status');
+    }
+    assert.strictEqual(relay.contributeStatusURL({ sourceURL: 'wss://spoke.example.org/contribute' }).href, 'https://spoke.example.org/api/contribute/status');
   } finally { teardown(relay); }
 });
 
@@ -26749,9 +26932,9 @@ test('#24538 no quota reading holds by default as quota_unmeasurable, and the op
   } finally { console.warn = warn; console.log = log; teardown(admit); }
 });
 
-// #25126: copilot has no built-in quota reader, so the unprovisioned warning
-// must say so and name the three ways out instead of the generic message.
-test('#25126 copilot unprovisioned warning names the missing reader and the three options', () => {
+// #25126/#25129: an unprovisioned Copilot relay names the built-in
+// allowance option alongside the existing ways to proceed.
+test('#25126 copilot unprovisioned warning names the missing reading and the four options', () => {
   const none = { HIVE_CONTRIBUTOR_QUOTA_POOL_DIR: '', HIVE_CONTRIBUTOR_QUOTA_READING_FILE: '', HIVE_CONTRIBUTOR_QUOTA_READING_JSON: '' };
   const warn = console.warn;
   const log = console.log; console.log = () => {};
@@ -26761,9 +26944,9 @@ test('#25126 copilot unprovisioned warning names the missing reader and the thre
   try {
     const d = held.evaluateContributorQuota({ title: 'x', complexity: 'medium' });
     assert.deepStrictEqual([d.admit, d.reason], [false, 'quota_unmeasurable']);
-    const copilot = warned.filter(w => w.includes('copilot backend has no built-in quota reader'));
+    const copilot = warned.filter(w => w.includes('copilot backend has no quota reading configured'));
     assert.strictEqual(copilot.length, 1, `want one copilot warning, got ${JSON.stringify(warned)}`);
-    for (const needle of ['--budget-kind pay_per_use', 'HIVE_CONTRIBUTOR_QUOTA_READING_FILE', 'HIVE_CONTRIBUTOR_QUOTA_UNPROVISIONED=admit']) {
+    for (const needle of ['HIVE_CONTRIBUTOR_COPILOT_MONTHLY_ALLOWANCE=<n>', '--budget-kind pay_per_use', 'HIVE_CONTRIBUTOR_QUOTA_READING_FILE', 'HIVE_CONTRIBUTOR_QUOTA_UNPROVISIONED=admit']) {
       assert.ok(copilot[0].includes(needle), `warning must mention ${needle}: ${copilot[0]}`);
     }
   } finally { teardown(held); }
@@ -26772,7 +26955,7 @@ test('#25126 copilot unprovisioned warning names the missing reader and the thre
   try {
     const d = admit.evaluateContributorQuota({ title: 'x', complexity: 'medium' });
     assert.deepStrictEqual([d.admit, d.reason], [true, 'unprovisioned']);
-    const copilot = warned.filter(w => w.includes('copilot backend has no built-in quota reader'));
+    const copilot = warned.filter(w => w.includes('copilot backend has no quota reading configured'));
     assert.strictEqual(copilot.length, 1, `want one copilot warning, got ${JSON.stringify(warned)}`);
     assert.ok(copilot[0].includes('may consume paid premium requests'), copilot[0]);
   } finally { console.warn = warn; console.log = log; teardown(admit); }
