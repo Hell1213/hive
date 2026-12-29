@@ -1072,8 +1072,8 @@ func (c *Engine) withdrawNudge(ctx context.Context, store *stagelabels.Store, ke
 // follow-up the keep owes: a PR whose running fix task the sink kept
 // because a check started again on the same head (fixRunsWhileChecksPending
 // in the dashboard hub) has stopped waiting on that check — it left
-// ReviewPending, or stays there for a reason that no longer waits on a
-// check, or the check it waits on runs on a newer head. The checks
+// ReviewPending and Reviewed, or stays in one for a reason that no longer
+// waits on a check, or the check it waits on runs on a newer head. The checks
 // finished, so the task ends and its push key is revoked instead of
 // waiting out the worker's lease, which let a worker push a new head over
 // a green or reviewed one (review of hivecommons/hive#27141). The stage
@@ -1090,46 +1090,70 @@ func (c *Engine) resolveNudge(ctx context.Context, rec stagelabels.Record, had b
 	c.contributorNudge.Resolve(ctx, obs.Owner, obs.Repo, obs.Number)
 }
 
-// leftReviewPendingAfterPendingCheck reports that rec sat in ReviewPending
-// only because a check started again on a head that had just left 072 (the
-// trailing hop came from 072 with a reason that waits on a check, the move
-// the sink keeps a running fix task for), and that wait is over. It is
-// over when the pass moves the PR anywhere but back to 072 (the head is as
-// red as it was, so the task goes on) or to ReviewPending itself while a
-// check still runs on the head the keep was granted for. A PR that stays
-// at ReviewPending for a reason that no longer waits on a check — a green
-// head waiting only on review reads review-gate:…, and a same-stage reason
-// change appends no hop, so the trailing hop still names the finished
-// check; a pending reason rewritten to ci-reporting-unverified after an
-// API read error still waits, while a confirmed ci-reporting-stalled check
-// has stopped without a verdict — or whose check now runs on a head the
-// keep was not granted for is reported. next is the stage the pass moved
-// the PR to, or None when the PR left the ladder entirely (merged,
-// closed); obs carries the head and reason this pass classified the PR at
-// next, which is what the stage pass writes to the record the sink reads.
-// The reason judgement is cistatus.ReasonAwaitsCheck, the same one the
-// hub's keep (fixRunsWhileChecksPending) uses, so a removal this report
-// asks for is never re-kept.
+// leftReviewPendingAfterPendingCheck reports that rec sat in ReviewPending,
+// or in Reviewed after it, only because a check started again on a head that
+// had just left 072 (pendingCheckEntryHop, the move the sink keeps a running
+// fix task for), and that wait is over. It is over when the pass moves the PR
+// out of both stages other than back to 072 (the head is as red as it was, so
+// the task goes on), or leaves it in either for a reason that no longer waits
+// on a check, or for a check running on a head the keep was not granted for.
+// The approval alone does not end it: the reviewers can approve a head while
+// its checks still run (hivecommons/hive#27794). A green head waiting only on
+// review reads review-gate:…, and a same-stage reason change appends no hop,
+// so the hop still names the finished check; a pending reason rewritten to
+// ci-reporting-unverified after an API read error still waits, while a
+// confirmed ci-reporting-stalled check has stopped without a verdict. next is
+// the stage the pass moved the PR to, or None when the PR left the ladder
+// entirely (merged, closed); obs carries the head and reason this pass
+// classified the PR at next, which is what the stage pass writes to the
+// record the sink reads. The reason judgement is cistatus.ReasonAwaitsCheck,
+// the same one the hub's keeps (fixRunsWhileChecksPending,
+// fixRunsForFailedCheck) use, so a removal this report asks for is never
+// re-kept.
 func leftReviewPendingAfterPendingCheck(rec stagelabels.Record, next stagelabels.Stage, obs stageObservation) bool {
-	if rec.Stage != stagelabels.ReviewPending || next == stagelabels.ReturnedToContributor || len(rec.History) == 0 {
+	if !awaitsReviewStage(rec.Stage) || next == stagelabels.ReturnedToContributor {
 		return false
 	}
-	hop := rec.History[len(rec.History)-1]
-	if hop.Stage != stagelabels.ReviewPending || hop.From != stagelabels.ReturnedToContributor ||
-		!cistatus.ReasonAwaitsCheck(hop.Reason) {
+	hop, ok := pendingCheckEntryHop(rec)
+	if !ok {
 		return false
 	}
-	if next != stagelabels.ReviewPending {
+	if !awaitsReviewStage(next) {
 		return true
 	}
-	// Still at ReviewPending: the wait goes on only while a check is not
-	// yet finished on the head the keep was granted for. The reason this
-	// pass read names what the PR now waits on, and a head other than the
-	// hop's is not the head the kept dispatch works on.
+	// Still at ReviewPending or Reviewed: the wait goes on only while a
+	// check is not yet finished on the head the keep was granted for. The
+	// reason this pass read names what the PR now waits on, and a head other
+	// than the hop's is not the head the kept dispatch works on.
 	if !cistatus.ReasonAwaitsCheck(obs.Reason) {
 		return true
 	}
 	return hop.Head != "" && obs.HeadSHA != "" && !strings.EqualFold(obs.HeadSHA, hop.Head)
+}
+
+// awaitsReviewStage reports the two stages a kept fix task can sit in: a PR
+// waiting for its reviewers, and one they approved.
+func awaitsReviewStage(s stagelabels.Stage) bool {
+	return s == stagelabels.ReviewPending || s == stagelabels.Reviewed
+}
+
+// pendingCheckEntryHop returns the hop that took rec from 072 to ReviewPending
+// or Reviewed for a reason that waits on a check, when the record has only
+// moved between those two stages since.
+func pendingCheckEntryHop(rec stagelabels.Record) (stagelabels.Hop, bool) {
+	for i := len(rec.History) - 1; i >= 0; i-- {
+		hop := rec.History[i]
+		if !awaitsReviewStage(hop.Stage) {
+			break
+		}
+		if hop.From == stagelabels.ReturnedToContributor {
+			return hop, cistatus.ReasonAwaitsCheck(hop.Reason)
+		}
+		if !awaitsReviewStage(hop.From) {
+			break
+		}
+	}
+	return stagelabels.Hop{}, false
 }
 
 // TrustedHuman071MarkerPrefix opens the one comment a trusted human author

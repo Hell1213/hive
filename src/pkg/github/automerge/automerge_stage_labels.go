@@ -2537,7 +2537,7 @@ func (c *Engine) ApplyStageLabels(ctx context.Context) (StageLabelResult, error)
 					c.resolveNudge(ctx, prevRec, hadPrev, verdict.Stage, obs)
 				}
 				c.withdrawNudge(ctx, store, key, obs)
-			} else if verdict.Stage == stagelabels.NeedsAuthor && hadPrev && prevRec.Stage == stagelabels.ReviewPending {
+			} else if verdict.Stage == stagelabels.NeedsAuthor && hadPrev && awaitsReviewStage(prevRec.Stage) {
 				// A kept task whose PR moved on to 071 ends too: the check
 				// finished and the author owes work. A move straight from
 				// 072 to 071 still reports nothing — the author owes the

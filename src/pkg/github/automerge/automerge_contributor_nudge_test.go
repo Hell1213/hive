@@ -640,6 +640,14 @@ func TestResolveNudgeReportsReviewPendingLeftAfterPendingCheck(t *testing.T) {
 	at := func(reason, head string) stageObservation {
 		return stageObservation{Owner: "acme", Repo: "widget", Number: 7, Reason: reason, HeadSHA: head}
 	}
+	// reviewed is a record that left 072 for a pending check and was then
+	// approved while that check still ran.
+	reviewed := func(head string) stagelabels.Record {
+		return stagelabels.Record{Stage: stagelabels.Reviewed, History: []stagelabels.Hop{
+			{Stage: stagelabels.ReviewPending, From: stagelabels.ReturnedToContributor, Reason: "check-pending", Head: head},
+			{Stage: stagelabels.Reviewed, From: stagelabels.ReviewPending, Reason: "check-pending", Head: head},
+		}}
+	}
 	for _, tc := range []struct {
 		name string
 		rec  stagelabels.Record
@@ -666,6 +674,13 @@ func TestResolveNudgeReportsReviewPendingLeftAfterPendingCheck(t *testing.T) {
 		{"the check ended red again", reviewPending(stagelabels.ReturnedToContributor, "check-pending"), true, stagelabels.ReturnedToContributor, at("", ""), false},
 		{"review pending not entered from 072", reviewPending(stagelabels.AwaitingMergeAdmission, "check-pending"), true, stagelabels.Reviewed, at("", ""), false},
 		{"review pending for a review gate", reviewPending(stagelabels.ReturnedToContributor, "review-gate:awaiting-review-approval"), true, stagelabels.Reviewed, at("", ""), false},
+		{"reviewed, still waiting on the check", reviewed("abc"), true, stagelabels.Reviewed, at("check-pending", "abc"), false},
+		{"reviewed, check running again at review pending", reviewed("abc"), true, stagelabels.ReviewPending, at("check-pending", "abc"), false},
+		{"reviewed, new head", reviewed("abc"), true, stagelabels.Reviewed, at("check-pending", "def"), true},
+		{"reviewed, checks finished", reviewed("abc"), true, stagelabels.Reviewed, at("contributor-lane:soaking", "abc"), true},
+		{"reviewed, then merge admission", reviewed("abc"), true, stagelabels.AwaitingMergeAdmission, at("check-pending", "abc"), true},
+		{"reviewed, then needs-author", reviewed("abc"), true, stagelabels.NeedsAuthor, at("", "abc"), true},
+		{"reviewed, the check ended red", reviewed("abc"), true, stagelabels.ReturnedToContributor, at("", "abc"), false},
 		{"no previous record", reviewPending(stagelabels.ReturnedToContributor, "check-pending"), false, stagelabels.Reviewed, at("", ""), false},
 	} {
 		sink := &fakeNudgeSink{}
@@ -677,6 +692,27 @@ func TestResolveNudgeReportsReviewPendingLeftAfterPendingCheck(t *testing.T) {
 	}
 	// No sink configured: nothing to report, nothing to panic on.
 	(&Engine{}).resolveNudge(context.Background(), reviewPending(stagelabels.ReturnedToContributor, "check-pending"), true, stagelabels.Reviewed, stageObservation{})
+}
+
+// A PR approved while a check still runs sits at reviewed with its fix task
+// kept (hivecommons/hive#27794). The stage pass must still report a new head
+// from there, or the task outlives the head it works on.
+func TestStagePassReportsANewHeadAfterTheApproval(t *testing.T) {
+	api, closeAPI := seededStageAPI(t)
+	defer closeAPI()
+	clock := &contributorLaneClock{at: time.Date(2026, 12, 28, 23, 0, 0, 0, time.UTC)}
+	sink := &fakeNudgeSink{}
+	e := newNudgeEngine(t, apiURLOf(t, api), clock, sink, StageLabelPolicy{Enabled: true})
+	store := e.stageStoreOrShared()
+	key := stageKey("acme", "widget", 7)
+	store.ObserveHead(key, "aaa", stagelabels.ReturnedToContributor, "check-failing:unit")
+	store.ObserveHead(key, "aaa", stagelabels.ReviewPending, "check-pending")
+	store.ObserveHead(key, "aaa", stagelabels.Reviewed, "check-pending")
+
+	contributorStagePass(t, e, api, nudgePR(7, "bbb"), "check-pending")
+	if len(sink.resolved) != 1 || sink.resolved[0] != 7 {
+		t.Fatalf("the new head after the approval was not reported: resolved=%v", sink.resolved)
+	}
 }
 
 // contributorStagePass observes acme/widget#7 once through the contributor
